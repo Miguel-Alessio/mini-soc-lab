@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """
-SOC Engine - detectie SSH Brute Force + atacuri Web (LFI / SQLi)
-cu raspuns automat (SOAR) prin iptables pe nodul victima.
+SOC Engine - SSH brute force + web attack (LFI / SQLi) detection
+with automated response (SOAR) via iptables on the victim node.
 
-Rulare:
+Usage:
     python3 scripts/soc_engine.py --config configs/config.json
-    python3 scripts/soc_engine.py --dry-run      # detecteaza, dar nu blocheaza
+    python3 scripts/soc_engine.py --dry-run      # detect, but never block
 """
 import argparse
 import ipaddress
@@ -33,7 +33,7 @@ LFI_PATTERNS = [r"\.\./", r"\.\.\\", r"/etc/passwd", r"/etc/shadow", r"/proc/sel
 SQLI_PATTERNS = [
     r"union\s+select",
     r"'\s*or\s*'?1'?\s*=\s*'?1",
-    r"--(?:\s|$)",          # comentariu SQL la final / urmat de spatiu (mai putine FP decat "--")
+    r"--(?:\s|$)",          # SQL comment at the end / followed by whitespace (fewer FPs than a bare "--")
     r"/\*.*?\*/",
     r";\s*drop\s+table",
     r";\s*select",
@@ -49,18 +49,18 @@ def load_config(path):
         with open(path) as f:
             cfg = json.load(f)
     except FileNotFoundError:
-        sys.exit(f"[FATAL] Config inexistent: {path} (copiaza configs/config.example.json)")
+        sys.exit(f"[FATAL] Config not found: {path} (copy configs/config.example.json)")
     except json.JSONDecodeError as e:
-        sys.exit(f"[FATAL] JSON invalid in {path}: {e}")
+        sys.exit(f"[FATAL] Invalid JSON in {path}: {e}")
 
     for key in ("log_file", "target", "whitelist", "ssh_bruteforce", "response"):
         if key not in cfg:
-            sys.exit(f"[FATAL] Lipseste cheia '{key}' din {path}")
+            sys.exit(f"[FATAL] Missing key '{key}' in {path}")
     return cfg
 
 
 def parse_ip(value):
-    """Returneaza un obiect IP valid sau None. Nimic nevalidat nu ajunge in comenzi."""
+    """Return a valid IP object or None. Nothing unvalidated ever reaches a command."""
     try:
         return ipaddress.ip_address(value)
     except ValueError:
@@ -79,7 +79,7 @@ class SocEngine:
         try:
             self.whitelist = [ipaddress.ip_network(n, strict=False) for n in cfg["whitelist"]]
         except ValueError as e:
-            sys.exit(f"[FATAL] Whitelist invalid: {e}")
+            sys.exit(f"[FATAL] Invalid whitelist: {e}")
 
         bf = cfg["ssh_bruteforce"]
         self.threshold = int(bf["threshold"])
@@ -91,7 +91,7 @@ class SocEngine:
 
         self.log_file = cfg["log_file"]
         self.failed_attempts = defaultdict(list)
-        self.blocked = set()  # {(ip, port)} blocate in sesiunea curenta
+        self.blocked = set()  # {(ip, port)} blocked during this run
 
     # ---------- helpers
 
@@ -101,27 +101,27 @@ class SocEngine:
     def block_ip(self, ip_str, port):
         ip = parse_ip(ip_str)
         if ip is None:
-            print(f"[ACTION SKIP] IP invalid, nu se executa nimic: {ip_str!r}")
+            print(f"[ACTION SKIP] Invalid IP, nothing executed: {ip_str!r}")
             return
         if port not in ALLOWED_PORTS:
-            print(f"[ACTION SKIP] Port nepermis: {port}")
+            print(f"[ACTION SKIP] Port not allowed: {port}")
             return
         if self.is_whitelisted(ip):
-            print(f"[ACTION SKIP] {ip} este in whitelist, refuz blocarea")
+            print(f"[ACTION SKIP] {ip} is whitelisted, refusing to block")
             return
         if (str(ip), port) in self.blocked:
-            print(f"[ACTION SKIP] {ip} deja blocat pe portul {port}")
+            print(f"[ACTION SKIP] {ip} already blocked on port {port}")
             return
         if not self.response_enabled:
-            print(f"[DETECT ONLY] Raspunsul automat e dezactivat ({ip}:{port})")
+            print(f"[DETECT ONLY] Automated response disabled ({ip}:{port})")
             return
         if self.dry_run:
-            print(f"[DRY-RUN] As bloca {ip} pe portul {port} (victima: {self.target_host})")
+            print(f"[DRY-RUN] Would block {ip} on port {port} (victim: {self.target_host})")
             self.blocked.add((str(ip), port))
             return
 
-        # -C verifica daca regula exista deja; -I INPUT 1 o pune inaintea regulii
-        # ESTABLISHED,RELATED, deci taie si conexiunile deja deschise ale atacatorului.
+        # -C checks whether the rule already exists; -I INPUT 1 places it above the
+        # ESTABLISHED,RELATED rule, so the attacker's already-open connections are cut too.
         spec = f"-s {ip} -p tcp --dport {port} -j DROP"
         remote_cmd = f"sudo iptables -C INPUT {spec} 2>/dev/null || sudo iptables -I INPUT 1 {spec}"
         cmd = [
@@ -136,23 +136,23 @@ class SocEngine:
         try:
             res = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
         except subprocess.TimeoutExpired:
-            print(f"[ACTION ERROR] Timeout SSH catre {self.target_host}")
+            print(f"[ACTION ERROR] SSH timeout to {self.target_host}")
             return
 
         if res.returncode == 0:
             self.blocked.add((str(ip), port))
-            print(f"[ACTION SUCCESS] IP {ip} blocat pe portul {port} (victima: {self.target_host})")
+            print(f"[ACTION SUCCESS] {ip} blocked on port {port} (victim: {self.target_host})")
         else:
             print(f"[ACTION ERROR] {res.stderr.strip()}")
 
-    # ---------- detectie SSH
+    # ---------- SSH detection
 
     def handle_ssh_fail(self, user, src_ip):
         ip = parse_ip(src_ip)
         if ip is None:
             return
         if self.is_whitelisted(ip):
-            print(f"[-] [FALSE POSITIVE] Esec SSH ignorat de la IP din whitelist: {ip}")
+            print(f"[-] [FALSE POSITIVE] SSH failure ignored from whitelisted IP: {ip}")
             return
 
         now = time.time()
@@ -160,13 +160,13 @@ class SocEngine:
         attempts.append(now)
         self.failed_attempts[src_ip] = attempts
 
-        print(f"[!] [ALERT - SSH] Esec #{len(attempts)} pentru '{user}' de la {src_ip}")
+        print(f"[!] [ALERT - SSH] Failure #{len(attempts)} for '{user}' from {src_ip}")
         if len(attempts) >= self.threshold:
-            print(f"\n[CRITICAL INCIDENT] SSH Brute Force de la {src_ip} - Blocare declansata")
+            print(f"\n[CRITICAL INCIDENT] SSH brute force from {src_ip} - blocking")
             self.block_ip(src_ip, 22)
             self.failed_attempts[src_ip].clear()
 
-    # ---------- detectie Web
+    # ---------- Web detection
 
     def handle_web(self, src_ip, method, raw_uri, status_code):
         ip = parse_ip(src_ip)
@@ -175,24 +175,24 @@ class SocEngine:
         uri = urllib.parse.unquote_plus(raw_uri)
 
         if self.is_whitelisted(ip):
-            print(f"[-] [FALSE POSITIVE] Trafic web ignorat de la IP din whitelist: {ip}")
+            print(f"[-] [FALSE POSITIVE] Web traffic ignored from whitelisted IP: {ip}")
             return
 
         for name, regex in (("Local File Inclusion / Traversal", LFI_REGEX),
                             ("SQL Injection", SQLI_REGEX)):
             if regex.search(uri):
                 print("\n" + "!" * 50)
-                print(f"[CRITICAL WEB INCIDENT] {name} detectat!")
-                print(f"[*] Sursa: {src_ip} | Metoda: {method} | Cod HTTP: {status_code}")
+                print(f"[CRITICAL WEB INCIDENT] {name} detected!")
+                print(f"[*] Source: {src_ip} | Method: {method} | HTTP status: {status_code}")
                 print(f"[*] URI: {uri}")
                 print("!" * 50 + "\n")
                 self.block_ip(src_ip, 80)
                 return
 
         if status_code.startswith("4"):
-            print(f"[*] [SUSPICIOUS_WEB] Client error ({status_code}) de la {src_ip}: {method} {uri}")
+            print(f"[*] [SUSPICIOUS_WEB] Client error ({status_code}) from {src_ip}: {method} {uri}")
         elif status_code.startswith("2"):
-            print(f"[-] [BENIGN_WEB] Trafic legitim ({status_code}) de la {src_ip}: {method} {uri}")
+            print(f"[-] [BENIGN_WEB] Legitimate traffic ({status_code}) from {src_ip}: {method} {uri}")
 
     # ---------- dispatcher
 
@@ -209,7 +209,7 @@ class SocEngine:
 # ---------------------------------------------------------------- log tailing
 
 def follow(path):
-    """tail -F: urmareste fisierul si il redeschide dupa logrotate / truncare."""
+    """tail -F: follow the file and reopen it after logrotate / truncation."""
     f = open(path, "r", errors="replace")
     f.seek(0, os.SEEK_END)
     inode = os.fstat(f.fileno()).st_ino
@@ -228,38 +228,38 @@ def follow(path):
         try:
             st = os.stat(path)
         except FileNotFoundError:
-            continue  # fisierul e in curs de rotire
+            continue  # file is being rotated
         if st.st_ino != inode or st.st_size < f.tell():
             f.close()
             f = open(path, "r", errors="replace")
             inode = os.fstat(f.fileno()).st_ino
             buf = ""
-            print("[i] Fisier de log rotit/trunchiat - redeschis")
+            print("[i] Log file rotated/truncated - reopened")
 
 
 # ---------------------------------------------------------------- main
 
 def main():
     parser = argparse.ArgumentParser(description="Mini-SOC detection & response engine")
-    parser.add_argument("-c", "--config", default=DEFAULT_CONFIG, help="cale catre config.json")
-    parser.add_argument("--dry-run", action="store_true", help="detecteaza fara sa blocheze")
+    parser.add_argument("-c", "--config", default=DEFAULT_CONFIG, help="path to config.json")
+    parser.add_argument("--dry-run", action="store_true", help="detect without blocking")
     args = parser.parse_args()
 
-    sys.stdout.reconfigure(line_buffering=True)  # output imediat in journalctl
+    sys.stdout.reconfigure(line_buffering=True)  # immediate output in journalctl
 
     engine = SocEngine(load_config(args.config), force_dry_run=args.dry_run)
-    mode = "DRY-RUN" if engine.dry_run else ("ACTIV" if engine.response_enabled else "DETECT ONLY")
-    print(f"[+] SOC Engine v4 (SSH + Web IDS/IPS) pe lab-server | mod: {mode}")
-    print(f"[+] Log: {engine.log_file} | Victima: {engine.target_host} | "
-          f"Prag SSH: {engine.threshold}/{engine.window:g}s")
+    mode = "DRY-RUN" if engine.dry_run else ("LIVE" if engine.response_enabled else "DETECT ONLY")
+    print(f"[+] SOC Engine v4 (SSH + Web IDS/IPS) | mode: {mode}")
+    print(f"[+] Log: {engine.log_file} | Victim: {engine.target_host} | "
+          f"SSH threshold: {engine.threshold}/{engine.window:g}s")
 
     try:
         for line in follow(engine.log_file):
             engine.process_line(line)
     except PermissionError:
-        sys.exit(f"[FATAL] Fara drept de citire pe {engine.log_file} (adauga userul in grupul adm)")
+        sys.exit(f"[FATAL] No read permission on {engine.log_file} (add the user to the adm group)")
     except KeyboardInterrupt:
-        print("\n[+] Oprit.")
+        print("\n[+] Stopped.")
 
 
 if __name__ == "__main__":
