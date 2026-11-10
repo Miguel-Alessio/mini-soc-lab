@@ -41,6 +41,48 @@ SQLI_PATTERNS = [
 LFI_REGEX = re.compile("|".join(LFI_PATTERNS), re.IGNORECASE)
 SQLI_REGEX = re.compile("|".join(SQLI_PATTERNS), re.IGNORECASE)
 
+# Detection rules and their MITRE ATT&CK mapping (https://attack.mitre.org).
+RULES = {
+    "ssh_bruteforce": {
+        "name": "SSH brute force",
+        "technique": "T1110.001",
+        "technique_name": "Brute Force: Password Guessing",
+        "tactic": "TA0006",
+        "tactic_name": "Credential Access",
+        "severity": "high",
+    },
+    "web_lfi": {
+        "name": "Local File Inclusion / Traversal",
+        "technique": "T1190",
+        "technique_name": "Exploit Public-Facing Application",
+        "tactic": "TA0001",
+        "tactic_name": "Initial Access",
+        "severity": "high",
+    },
+    "web_sqli": {
+        "name": "SQL Injection",
+        "technique": "T1190",
+        "technique_name": "Exploit Public-Facing Application",
+        "tactic": "TA0001",
+        "tactic_name": "Initial Access",
+        "severity": "high",
+    },
+}
+
+
+def attack_line(rule_id):
+    r = RULES[rule_id]
+    return (f"[*] MITRE ATT&CK: {r['technique']} {r['technique_name']} "
+            f"(tactic: {r['tactic_name']}, {r['tactic']}) | severity: {r['severity']}")
+
+
+def print_rules():
+    print(f"{'RULE':<16} {'TECHNIQUE':<10} {'TACTIC':<26} SEVERITY")
+    for rule_id, r in RULES.items():
+        tactic = f"{r['tactic_name']} ({r['tactic']})"
+        print(f"{rule_id:<16} {r['technique']:<10} {tactic:<26} {r['severity']}")
+        print(f"{'':<16} {r['technique_name']}")
+
 
 # ---------------------------------------------------------------- config
 
@@ -163,6 +205,7 @@ class SocEngine:
         print(f"[!] [ALERT - SSH] Failure #{len(attempts)} for '{user}' from {src_ip}")
         if len(attempts) >= self.threshold:
             print(f"\n[CRITICAL INCIDENT] SSH brute force from {src_ip} - blocking")
+            print(attack_line("ssh_bruteforce"))
             self.block_ip(src_ip, 22)
             self.failed_attempts[src_ip].clear()
 
@@ -178,13 +221,13 @@ class SocEngine:
             print(f"[-] [FALSE POSITIVE] Web traffic ignored from whitelisted IP: {ip}")
             return
 
-        for name, regex in (("Local File Inclusion / Traversal", LFI_REGEX),
-                            ("SQL Injection", SQLI_REGEX)):
+        for rule_id, regex in (("web_lfi", LFI_REGEX), ("web_sqli", SQLI_REGEX)):
             if regex.search(uri):
                 print("\n" + "!" * 50)
-                print(f"[CRITICAL WEB INCIDENT] {name} detected!")
+                print(f"[CRITICAL WEB INCIDENT] {RULES[rule_id]['name']} detected!")
                 print(f"[*] Source: {src_ip} | Method: {method} | HTTP status: {status_code}")
                 print(f"[*] URI: {uri}")
+                print(attack_line(rule_id))
                 print("!" * 50 + "\n")
                 self.block_ip(src_ip, 80)
                 return
@@ -243,7 +286,13 @@ def main():
     parser = argparse.ArgumentParser(description="Mini-SOC detection & response engine")
     parser.add_argument("-c", "--config", default=DEFAULT_CONFIG, help="path to config.json")
     parser.add_argument("--dry-run", action="store_true", help="detect without blocking")
+    parser.add_argument("--list-rules", action="store_true",
+                        help="print the detection rules and their MITRE ATT&CK mapping, then exit")
     args = parser.parse_args()
+
+    if args.list_rules:
+        print_rules()
+        return
 
     sys.stdout.reconfigure(line_buffering=True)  # immediate output in journalctl
 
