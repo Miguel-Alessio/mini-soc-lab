@@ -44,6 +44,7 @@ flowchart LR
 | Rule | Logic | Response |
 |---|---|---|
 | SSH brute force | `Failed password for ...` from the same IP, ≥ `threshold` times within `window_seconds` (default 3 in 60 s) | Block IP on TCP 22 |
+| SSH login after failures | `Accepted password for ...` from an IP with ≥ `compromise_min_failures` failures in the last `compromise_lookback_seconds` (default 3 in 10 min). Catches successful brute force, including slow guessing that stays under the brute-force threshold | Critical alert + IR checklist, block IP on TCP 22 (cuts the open session) |
 | Directory traversal / LFI | Decoded request URI matches `../`, `..\`, `/etc/passwd`, `/etc/shadow`, `/proc/self` | Block IP on TCP 80 |
 | SQL injection | Decoded request URI matches `union select`, `' or '1'='1`, trailing `--`, `/* */`, `; drop table`, `; select` | Block IP on TCP 80 |
 
@@ -56,10 +57,15 @@ to print the mapping.
 | Rule ID | Detection | Technique | Tactic | Severity |
 |---|---|---|---|---|
 | `ssh_bruteforce` | SSH brute force | [T1110.001](https://attack.mitre.org/techniques/T1110/001/) Brute Force: Password Guessing | [TA0006](https://attack.mitre.org/tactics/TA0006/) Credential Access | high |
+| `ssh_compromise` | SSH login after failures | [T1078.003](https://attack.mitre.org/techniques/T1078/003/) Valid Accounts: Local Accounts | [TA0001](https://attack.mitre.org/tactics/TA0001/) Initial Access | critical |
 | `web_lfi` | Directory traversal / LFI | [T1190](https://attack.mitre.org/techniques/T1190/) Exploit Public-Facing Application | [TA0001](https://attack.mitre.org/tactics/TA0001/) Initial Access | high |
 | `web_sqli` | SQL injection | [T1190](https://attack.mitre.org/techniques/T1190/) Exploit Public-Facing Application | [TA0001](https://attack.mitre.org/tactics/TA0001/) Initial Access | high |
 
 **Mapping notes**
+- **`ssh_compromise` is a correlation rule**: it links T1110.001 (guessing) to T1078.003 (logging
+  in with the guessed credentials). The second step is the one that matters, because it means the
+  attacker is in. Key-based logins (`Accepted publickey`) are not flagged, since a key can't be
+  guessed through password failures.
 - **T1110.001, not T1110 in general**: the rule counts repeated password failures against SSH,
   which is password guessing. Spraying one password across many users (T1110.003) would look
   different in the logs (many usernames, few attempts each) and isn't detected yet.
@@ -82,6 +88,10 @@ to print the mapping.
   command is built as an argument list (no `shell=True`), so attacker-controlled log data can't
   inject commands.
 - `iptables -C` is checked before inserting, so a rule is never duplicated.
+- **Self-protection**: the victim's own IP and loopback (`127.0.0.0/8`) are never blocked, whatever
+  the whitelist says. Attacks from them are still alerted on, but left for manual investigation.
+  Without this, an attack launched from the victim itself (or a log line naming its IP) would make
+  the SOAR firewall the victim against its own traffic.
 - The DROP is inserted at position 1 (`-I INPUT 1`), *above* the `ESTABLISHED,RELATED` accept
   rule, so the attacker's already-open connections are cut as well.
 - Rules live only in RAM and disappear on reboot, which keeps the lab easy to reset.
@@ -169,6 +179,7 @@ journalctl -u soc-engine -f
 | `target.host` / `target.user` / `target.ssh_key` | Victim node and the SSH identity used for the response |
 | `whitelist` | IPs or CIDR subnets that are never blocked |
 | `ssh_bruteforce.threshold` / `window_seconds` | Failures per IP within the sliding window that trigger a block |
+| `ssh_bruteforce.compromise_min_failures` / `compromise_lookback_seconds` | Failures per IP within this longer window that turn a successful password login into a critical incident |
 | `response.enabled` | `false` = detect and alert only |
 | `response.dry_run` | `true` = log the block action without executing it (same as `--dry-run`) |
 
@@ -190,6 +201,22 @@ Expected:
 [*] MITRE ATT&CK: T1110.001 Brute Force: Password Guessing (tactic: Credential Access, TA0006) | severity: high
 [ACTION SUCCESS] 192.0.2.30 blocked on port 22 (victim: 192.0.2.20)
 ```
+
+**1b. Successful brute force, low-and-slow**
+
+Guess slowly enough to stay under the brute-force threshold, then log in with the right password:
+```bash
+ssh <user>@<victim-ip>      # 2 wrong passwords, then Ctrl+C
+sleep 65                    # let the 60 s brute-force window expire
+ssh <user>@<victim-ip>      # 1 wrong password, then the correct one
+```
+Expected: no brute-force incident (the counter restarts at #1), but the login triggers:
+```
+[CRITICAL INCIDENT] Successful SSH login after 3 failures - likely compromised account!
+[*] Account: '<user>' | Source: 192.0.2.30 | Method: password
+[*] MITRE ATT&CK: T1078.003 Valid Accounts: Local Accounts (tactic: Initial Access, TA0001) | severity: critical
+```
+followed by a block on port 22 that freezes the attacker's freshly opened session.
 
 **2. Directory traversal / LFI**
 ```bash
@@ -263,6 +290,11 @@ A reboot of the victim also clears all rules.
 - **No automatic unblock.** Blocks last until reboot or manual removal. A TTL with automatic
   expiry would be the next feature.
 - **In-memory state.** Counters and the blocked-IP list reset when the engine restarts.
+- **Very slow guessing evades `ssh_compromise`.** Failures are remembered for
+  `compromise_lookback_seconds` (10 min by default). An attacker who waits longer than that between
+  guesses is never correlated. A longer window catches slower attackers but flags more legitimate
+  users who mistyped a password hours earlier. Real SIEMs combine long windows with per-account
+  baselines.
 
 ## License
 

@@ -25,6 +25,9 @@ IP_RE = r"\d{1,3}(?:\.\d{1,3}){3}"
 SSH_FAIL_REGEX = re.compile(
     rf"sshd\[\d+\]: Failed password for (?:invalid user )?(\S+) from ({IP_RE})"
 )
+SSH_ACCEPT_REGEX = re.compile(
+    rf"sshd\[\d+\]: Accepted (password|keyboard-interactive/pam|publickey) for (\S+) from ({IP_RE})"
+)
 NGINX_REGEX = re.compile(
     rf"nginx_access:\s+({IP_RE})\s+-\s+\S+\s+\[.*?\]\s+\"(\w+)\s+(.*?)\s+HTTP/[^\"]*\"\s+(\d{{3}})"
 )
@@ -50,6 +53,14 @@ RULES = {
         "tactic": "TA0006",
         "tactic_name": "Credential Access",
         "severity": "high",
+    },
+    "ssh_compromise": {
+        "name": "SSH login after failed attempts (likely compromised account)",
+        "technique": "T1078.003",
+        "technique_name": "Valid Accounts: Local Accounts",
+        "tactic": "TA0001",
+        "tactic_name": "Initial Access",
+        "severity": "critical",
     },
     "web_lfi": {
         "name": "Local File Inclusion / Traversal",
@@ -82,6 +93,8 @@ def print_rules():
         tactic = f"{r['tactic_name']} ({r['tactic']})"
         print(f"{rule_id:<16} {r['technique']:<10} {tactic:<26} {r['severity']}")
         print(f"{'':<16} {r['technique_name']}")
+    print("\nCorrelation: ssh_compromise fires when an IP with recent T1110.001 activity "
+          "logs in successfully.")
 
 
 # ---------------------------------------------------------------- config
@@ -123,16 +136,30 @@ class SocEngine:
         except ValueError as e:
             sys.exit(f"[FATAL] Invalid whitelist: {e}")
 
+        # Self-protection: the SOAR must never firewall the lab's own infrastructure,
+        # whatever the whitelist says. Otherwise traffic from the victim itself (or a
+        # forged log line naming it) would make the engine block the victim's own IP.
+        target_ip = parse_ip(self.target_host)
+        if target_ip is None:
+            sys.exit(f"[FATAL] target.host must be an IP address: {self.target_host!r}")
+        self.protected = [ipaddress.ip_network(f"{target_ip}/32"),
+                          ipaddress.ip_network("127.0.0.0/8")]
+
         bf = cfg["ssh_bruteforce"]
         self.threshold = int(bf["threshold"])
         self.window = float(bf["window_seconds"])
+        # Longer memory of failures, used to spot a successful login that follows them.
+        # It also catches "low-and-slow" guessing that stays under threshold/window.
+        self.compromise_lookback = float(bf.get("compromise_lookback_seconds", 600))
+        self.compromise_min_failures = int(bf.get("compromise_min_failures", 3))
 
         resp = cfg["response"]
         self.response_enabled = bool(resp.get("enabled", True))
         self.dry_run = force_dry_run or bool(resp.get("dry_run", False))
 
         self.log_file = cfg["log_file"]
-        self.failed_attempts = defaultdict(list)
+        self.failed_attempts = defaultdict(list)   # short window, for the brute-force rule
+        self.failure_history = defaultdict(list)   # [(timestamp, user)], for ssh_compromise
         self.blocked = set()  # {(ip, port)} blocked during this run
 
     # ---------- helpers
@@ -140,7 +167,9 @@ class SocEngine:
     def is_whitelisted(self, ip):
         return any(ip in net for net in self.whitelist)
 
-    def block_ip(self, ip_str, port):
+    def block_ip(self, ip_str, port, force=False):
+        """force=True skips the local 'already blocked' cache and re-checks on the victim
+        (used when a login succeeded, i.e. an earlier block may have failed or been removed)."""
         ip = parse_ip(ip_str)
         if ip is None:
             print(f"[ACTION SKIP] Invalid IP, nothing executed: {ip_str!r}")
@@ -148,10 +177,14 @@ class SocEngine:
         if port not in ALLOWED_PORTS:
             print(f"[ACTION SKIP] Port not allowed: {port}")
             return
+        if any(ip in net for net in self.protected):
+            print(f"[ACTION SKIP] {ip} is protected lab infrastructure (victim/loopback), "
+                  f"refusing to block - investigate manually")
+            return
         if self.is_whitelisted(ip):
             print(f"[ACTION SKIP] {ip} is whitelisted, refusing to block")
             return
-        if (str(ip), port) in self.blocked:
+        if (str(ip), port) in self.blocked and not force:
             print(f"[ACTION SKIP] {ip} already blocked on port {port}")
             return
         if not self.response_enabled:
@@ -202,12 +235,54 @@ class SocEngine:
         attempts.append(now)
         self.failed_attempts[src_ip] = attempts
 
+        history = [(t, u) for t, u in self.failure_history[src_ip]
+                   if now - t <= self.compromise_lookback]
+        history.append((now, user))
+        self.failure_history[src_ip] = history
+
         print(f"[!] [ALERT - SSH] Failure #{len(attempts)} for '{user}' from {src_ip}")
         if len(attempts) >= self.threshold:
             print(f"\n[CRITICAL INCIDENT] SSH brute force from {src_ip} - blocking")
             print(attack_line("ssh_bruteforce"))
             self.block_ip(src_ip, 22)
             self.failed_attempts[src_ip].clear()
+
+    def handle_ssh_accept(self, method, user, src_ip):
+        ip = parse_ip(src_ip)
+        if ip is None or self.is_whitelisted(ip):
+            return
+
+        now = time.time()
+        history = [(t, u) for t, u in self.failure_history[src_ip]
+                   if now - t <= self.compromise_lookback]
+        self.failure_history[src_ip] = history
+
+        if method == "publickey":
+            # A key can't be guessed by password brute force, so this is not the
+            # compromise pattern - but it's still worth seeing in the console.
+            print(f"[i] [SSH LOGIN] '{user}' from {src_ip} (publickey)")
+            return
+
+        if len(history) < self.compromise_min_failures:
+            print(f"[i] [SSH LOGIN] '{user}' from {src_ip} ({method}, "
+                  f"{len(history)} recent failure(s))")
+            return
+
+        first = now - history[0][0]
+        tried = sorted({u for _, u in history})
+        print("\n" + "#" * 60)
+        print(f"[CRITICAL INCIDENT] Successful SSH login after {len(history)} failures "
+              f"- likely compromised account!")
+        print(f"[*] Account: '{user}' | Source: {src_ip} | Method: {method}")
+        print(f"[*] Failures in the last {first:.0f}s, usernames tried: {', '.join(tried)}")
+        print(attack_line("ssh_compromise"))
+        print("[*] Recommended IR steps: reset the password of "
+              f"'{user}', review its session activity (last, auth.log, bash history), "
+              "check ~/.ssh/authorized_keys and crontab for persistence")
+        print("#" * 60 + "\n")
+        # Blocking port 22 with -I INPUT 1 also cuts the attacker's open session.
+        self.block_ip(src_ip, 22, force=True)
+        self.failure_history[src_ip].clear()
 
     # ---------- Web detection
 
@@ -243,6 +318,10 @@ class SocEngine:
         m = SSH_FAIL_REGEX.search(line)
         if m:
             self.handle_ssh_fail(*m.groups())
+            return
+        m = SSH_ACCEPT_REGEX.search(line)
+        if m:
+            self.handle_ssh_accept(*m.groups())
             return
         m = NGINX_REGEX.search(line)
         if m:

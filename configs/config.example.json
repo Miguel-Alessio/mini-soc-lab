@@ -5,7 +5,18 @@
     "user": "soc-user",
     "ssh_key": "~/.ssh/id_ed25519"
   },
-  "whitelist": ["192.0.2.1", "192.0.2.20"],
-  "ssh_bruteforce": { "threshold": 3, "window_seconds": 60 },
-  "response": { "enabled": true, "dry_run": false }
+  "whitelist": [
+    "192.0.2.1",
+    "192.0.2.20"
+  ],
+  "ssh_bruteforce": {
+    "threshold": 3,
+    "window_seconds": 60,
+    "compromise_lookback_seconds": 600,
+    "compromise_min_failures": 3
+  },
+  "response": {
+    "enabled": true,
+    "dry_run": false
+  }
 }
