@@ -12,3 +12,7 @@ __pycache__/
 id_*
 *.pem
 *.key
+
+# alerts produced by the engine (real IPs from the lab)
+alerts/
+*.jsonl

@@ -17,11 +17,17 @@ import sys
 import time
 import urllib.parse
 from collections import defaultdict
+from datetime import datetime, timezone
+from pathlib import Path
 
 DEFAULT_CONFIG = os.environ.get("SOC_CONFIG", "configs/config.json")
+REPO_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_ALERTS_FILE = REPO_ROOT / "alerts" / "alerts.jsonl"
 ALLOWED_PORTS = {22, 80}
 
 IP_RE = r"\d{1,3}(?:\.\d{1,3}){3}"
+# rsyslog line prefix: "<ISO timestamp> <hostname> ..."
+SYSLOG_PREFIX_REGEX = re.compile(r"^(\d{4}-\d{2}-\d{2}T\S+)\s+(\S+)\s")
 SSH_FAIL_REGEX = re.compile(
     rf"sshd\[\d+\]: Failed password for (?:invalid user )?(\S+) from ({IP_RE})"
 )
@@ -158,11 +164,46 @@ class SocEngine:
         self.dry_run = force_dry_run or bool(resp.get("dry_run", False))
 
         self.log_file = cfg["log_file"]
+        alerts_file = cfg.get("alerts", {}).get("file")
+        self.alerts_file = Path(os.path.expanduser(alerts_file)) if alerts_file else DEFAULT_ALERTS_FILE
+        if not self.alerts_file.is_absolute():
+            self.alerts_file = REPO_ROOT / self.alerts_file
+        self.alerts_file.parent.mkdir(parents=True, exist_ok=True)
+        self.current_line = ""  # raw log line being processed, attached to alerts
         self.failed_attempts = defaultdict(list)   # short window, for the brute-force rule
         self.failure_history = defaultdict(list)   # [(timestamp, user)], for ssh_compromise
         self.blocked = set()  # {(ip, port)} blocked during this run
 
     # ---------- helpers
+
+    def emit_alert(self, rule_id, src_ip, details, action):
+        """Append one incident to the alerts file as a JSON line (JSONL).
+        Field names loosely follow the Elastic Common Schema (ECS), so the file can be
+        shipped to Elasticsearch / Splunk / Wazuh later without reshaping."""
+        rule = RULES[rule_id]
+        m = SYSLOG_PREFIX_REGEX.match(self.current_line)
+        alert = {
+            "@timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "event": {
+                "original_time": m.group(1) if m else None,
+                "host": m.group(2) if m else None,
+            },
+            "rule": {"id": rule_id, "name": rule["name"], "severity": rule["severity"]},
+            "threat": {
+                "framework": "MITRE ATT&CK",
+                "technique": {"id": rule["technique"], "name": rule["technique_name"]},
+                "tactic": {"id": rule["tactic"], "name": rule["tactic_name"]},
+            },
+            "source": {"ip": src_ip},
+            "details": details,
+            "action": action,
+            "log": {"original": self.current_line},
+        }
+        try:
+            with open(self.alerts_file, "a") as f:
+                f.write(json.dumps(alert, ensure_ascii=False) + "\n")
+        except OSError as e:
+            print(f"[ALERT LOG ERROR] Could not write {self.alerts_file}: {e}")
 
     def is_whitelisted(self, ip):
         return any(ip in net for net in self.whitelist)
@@ -173,27 +214,27 @@ class SocEngine:
         ip = parse_ip(ip_str)
         if ip is None:
             print(f"[ACTION SKIP] Invalid IP, nothing executed: {ip_str!r}")
-            return
+            return "skipped_invalid_ip"
         if port not in ALLOWED_PORTS:
             print(f"[ACTION SKIP] Port not allowed: {port}")
-            return
+            return "skipped_port_not_allowed"
         if any(ip in net for net in self.protected):
             print(f"[ACTION SKIP] {ip} is protected lab infrastructure (victim/loopback), "
                   f"refusing to block - investigate manually")
-            return
+            return "skipped_protected"
         if self.is_whitelisted(ip):
             print(f"[ACTION SKIP] {ip} is whitelisted, refusing to block")
-            return
+            return "skipped_whitelisted"
         if (str(ip), port) in self.blocked and not force:
             print(f"[ACTION SKIP] {ip} already blocked on port {port}")
-            return
+            return "skipped_already_blocked"
         if not self.response_enabled:
             print(f"[DETECT ONLY] Automated response disabled ({ip}:{port})")
-            return
+            return "detect_only"
         if self.dry_run:
             print(f"[DRY-RUN] Would block {ip} on port {port} (victim: {self.target_host})")
             self.blocked.add((str(ip), port))
-            return
+            return "dry_run"
 
         # -C checks whether the rule already exists; -I INPUT 1 places it above the
         # ESTABLISHED,RELATED rule, so the attacker's already-open connections are cut too.
@@ -212,13 +253,14 @@ class SocEngine:
             res = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
         except subprocess.TimeoutExpired:
             print(f"[ACTION ERROR] SSH timeout to {self.target_host}")
-            return
+            return "error_timeout"
 
         if res.returncode == 0:
             self.blocked.add((str(ip), port))
             print(f"[ACTION SUCCESS] {ip} blocked on port {port} (victim: {self.target_host})")
-        else:
-            print(f"[ACTION ERROR] {res.stderr.strip()}")
+            return "blocked"
+        print(f"[ACTION ERROR] {res.stderr.strip()}")
+        return "error"
 
     # ---------- SSH detection
 
@@ -244,7 +286,12 @@ class SocEngine:
         if len(attempts) >= self.threshold:
             print(f"\n[CRITICAL INCIDENT] SSH brute force from {src_ip} - blocking")
             print(attack_line("ssh_bruteforce"))
-            self.block_ip(src_ip, 22)
+            result = self.block_ip(src_ip, 22)
+            self.emit_alert("ssh_bruteforce", src_ip, {
+                "user": user,
+                "failures_in_window": len(attempts),
+                "window_seconds": self.window,
+            }, action={"type": "block", "port": 22, "result": result})
             self.failed_attempts[src_ip].clear()
 
     def handle_ssh_accept(self, method, user, src_ip):
@@ -281,7 +328,14 @@ class SocEngine:
               "check ~/.ssh/authorized_keys and crontab for persistence")
         print("#" * 60 + "\n")
         # Blocking port 22 with -I INPUT 1 also cuts the attacker's open session.
-        self.block_ip(src_ip, 22, force=True)
+        result = self.block_ip(src_ip, 22, force=True)
+        self.emit_alert("ssh_compromise", src_ip, {
+            "user": user,
+            "auth_method": method,
+            "prior_failures": len(history),
+            "failure_span_seconds": round(first),
+            "usernames_tried": tried,
+        }, action={"type": "block", "port": 22, "result": result})
         self.failure_history[src_ip].clear()
 
     # ---------- Web detection
@@ -304,7 +358,13 @@ class SocEngine:
                 print(f"[*] URI: {uri}")
                 print(attack_line(rule_id))
                 print("!" * 50 + "\n")
-                self.block_ip(src_ip, 80)
+                result = self.block_ip(src_ip, 80)
+                self.emit_alert(rule_id, src_ip, {
+                    "http_method": method,
+                    "uri": uri,
+                    "uri_raw": raw_uri,
+                    "http_status": int(status_code),
+                }, action={"type": "block", "port": 80, "result": result})
                 return
 
         if status_code.startswith("4"):
@@ -315,6 +375,7 @@ class SocEngine:
     # ---------- dispatcher
 
     def process_line(self, line):
+        self.current_line = line.rstrip("\n")
         m = SSH_FAIL_REGEX.search(line)
         if m:
             self.handle_ssh_fail(*m.groups())
@@ -378,6 +439,7 @@ def main():
     engine = SocEngine(load_config(args.config), force_dry_run=args.dry_run)
     mode = "DRY-RUN" if engine.dry_run else ("LIVE" if engine.response_enabled else "DETECT ONLY")
     print(f"[+] SOC Engine v4 (SSH + Web IDS/IPS) | mode: {mode}")
+    print(f"[+] Alerts (JSONL): {engine.alerts_file}")
     print(f"[+] Log: {engine.log_file} | Victim: {engine.target_host} | "
           f"SSH threshold: {engine.threshold}/{engine.window:g}s")
 

@@ -18,5 +18,8 @@
   "response": {
     "enabled": true,
     "dry_run": false
+  },
+  "alerts": {
+    "file": "alerts/alerts.jsonl"
   }
 }

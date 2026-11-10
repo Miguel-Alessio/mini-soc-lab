@@ -106,7 +106,10 @@ to print the mapping.
 │   ├── rsyslog-server.conf     # lab-server receiver (hardened)
 │   └── 010_soc_automation      # sudoers drop-in for lab-vuln1
 ├── scripts/
-│   └── soc_engine.py           # detection & response engine
+│   ├── soc_engine.py           # detection & response engine
+│   └── alert_summary.py        # triage summary of alerts/alerts.jsonl
+├── alerts/                     # created at runtime, git-ignored
+│   └── alerts.jsonl            # one JSON object per incident
 ├── systemd/
 │   └── soc-engine.service      # run the engine as a service
 ├── LICENSE
@@ -157,6 +160,7 @@ cp configs/config.example.json configs/config.json   # edit IPs, user, whitelist
 python3 scripts/soc_engine.py --dry-run    # detect only, prints what it would block
 python3 scripts/soc_engine.py              # live mode
 python3 scripts/soc_engine.py --list-rules # print the rules and their ATT&CK mapping
+python3 scripts/alert_summary.py           # summarize the incidents recorded so far
 ```
 
 ### 4. (Optional) Run as a systemd service
@@ -182,8 +186,59 @@ journalctl -u soc-engine -f
 | `ssh_bruteforce.compromise_min_failures` / `compromise_lookback_seconds` | Failures per IP within this longer window that turn a successful password login into a critical incident |
 | `response.enabled` | `false` = detect and alert only |
 | `response.dry_run` | `true` = log the block action without executing it (same as `--dry-run`) |
+| `alerts.file` | Where incidents are written as JSONL (default `alerts/alerts.jsonl`, relative to the repo) |
 
 The engine also reads the config path from `$SOC_CONFIG` or `-c <path>`.
+
+## Alert output (JSONL)
+
+Besides the console output, every incident is appended to `alerts/alerts.jsonl` as one JSON
+object per line, the format SIEMs ingest. Field names loosely follow the
+[Elastic Common Schema](https://www.elastic.co/guide/en/ecs/current/index.html), so the file
+could be shipped to Elasticsearch, Splunk or Wazuh without reshaping. Example (pretty-printed):
+
+```json
+{
+  "@timestamp": "2026-11-10T20:56:37+00:00",
+  "event": { "original_time": "2026-11-10T20:52:00+00:00", "host": "lab-vuln1" },
+  "rule": {
+    "id": "ssh_compromise",
+    "name": "SSH login after failed attempts (likely compromised account)",
+    "severity": "critical"
+  },
+  "threat": {
+    "framework": "MITRE ATT&CK",
+    "technique": { "id": "T1078.003", "name": "Valid Accounts: Local Accounts" },
+    "tactic": { "id": "TA0001", "name": "Initial Access" }
+  },
+  "source": { "ip": "192.0.2.30" },
+  "details": {
+    "user": "pi-vuln", "auth_method": "password", "prior_failures": 3,
+    "failure_span_seconds": 92, "usernames_tried": ["pi-vuln"]
+  },
+  "action": { "type": "block", "port": 22, "result": "blocked" },
+  "log": { "original": "2026-11-10T20:52:00+00:00 lab-vuln1 sshd[1376]: Accepted password for pi-vuln from 192.0.2.30 port 60914 ssh2" }
+}
+```
+
+- `@timestamp` is when the engine raised the alert; `event.original_time` is the timestamp from
+  the victim's log line.
+- `action.result` records what the SOAR actually did: `blocked`, `dry_run`, `detect_only`,
+  `skipped_already_blocked`, `skipped_whitelisted`, `skipped_protected` or `error`.
+- `log.original` keeps the raw evidence line for the investigation.
+
+**Triage summary** (no extra tools needed):
+```bash
+python3 scripts/alert_summary.py              # counts by severity, rule/technique, IP, result
+python3 scripts/alert_summary.py --last 20    # plus the 20 most recent incidents
+```
+
+Or query it with `jq` (`sudo apt install jq`):
+```bash
+jq -c 'select(.rule.severity == "critical")' alerts/alerts.jsonl           # critical incidents only
+jq -r '.source.ip' alerts/alerts.jsonl | sort | uniq -c | sort -rn         # top attacker IPs
+jq -r '"\(.threat.technique.id) \(.rule.id)"' alerts/alerts.jsonl | sort | uniq -c
+```
 
 ## Test scenarios
 
