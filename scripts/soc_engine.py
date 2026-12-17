@@ -16,7 +16,7 @@ import subprocess
 import sys
 import time
 import urllib.parse
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -35,7 +35,7 @@ SSH_ACCEPT_REGEX = re.compile(
     rf"sshd\[\d+\]: Accepted (password|keyboard-interactive/pam|publickey) for (\S+) from ({IP_RE})"
 )
 NGINX_REGEX = re.compile(
-    rf"nginx_access:\s+({IP_RE})\s+-\s+\S+\s+\[.*?\]\s+\"(\w+)\s+(.*?)\s+HTTP/[^\"]*\"\s+(\d{{3}})"
+    rf"nginx_access:\s+({IP_RE})\s+-\s+\S+\s+\[.*?\]\s+\"(\w+)\s+(.*?)\s+HTTP/[^\"]*\"\s+(\d{{3}})\s+(\d+|-)"
 )
 
 LFI_PATTERNS = [r"\.\./", r"\.\.\\", r"/etc/passwd", r"/etc/shadow", r"/proc/self"]
@@ -49,6 +49,90 @@ SQLI_PATTERNS = [
 ]
 LFI_REGEX = re.compile("|".join(LFI_PATTERNS), re.IGNORECASE)
 SQLI_REGEX = re.compile("|".join(SQLI_PATTERNS), re.IGNORECASE)
+
+
+
+class WebBaseline:
+    """Learns the normal response size for each (path, HTTP status) from non-attack traffic.
+
+    An attack is then judged by evidence, not by the status code alone: an LFI request that
+    gets "200, 615 bytes" when the normal page for that path is also 615 bytes most likely had
+    its payload ignored. A different size means the server returned something unusual.
+    """
+
+    def __init__(self):
+        self.sizes = defaultdict(Counter)   # (path, status) -> Counter({size: count})
+
+    @staticmethod
+    def path_of(raw_uri):
+        try:
+            return urllib.parse.urlsplit(raw_uri).path or "/"
+        except ValueError:
+            return raw_uri.split("?", 1)[0] or "/"
+
+    @staticmethod
+    def parse_size(value):
+        return int(value) if value and value.isdigit() else None
+
+    def observe(self, raw_uri, status, size):
+        if size is not None:
+            self.sizes[(self.path_of(raw_uri), str(status))][size] += 1
+
+    def assess(self, raw_uri, status, size):
+        """Deterministic verdict on what the attacker got back. Goes into the alert as evidence."""
+        path, status = self.path_of(raw_uri), str(status)
+        result = {"response_bytes": size, "normal_bytes_for_path": None,
+                  "baseline_samples": 0, "response_vs_normal": None, "evidence": None}
+        if not status.startswith("2"):
+            result["response_vs_normal"] = "error_status"
+            result["evidence"] = (f"The server answered HTTP {status}: the request was rejected or "
+                                  f"failed, so no file or database content was returned.")
+            return result
+        if size is None:
+            result["response_vs_normal"] = "unknown_size"
+            result["evidence"] = "The log line has no response size; success cannot be judged."
+            return result
+        seen = self.sizes.get((path, status))
+        if not seen:
+            result["response_vs_normal"] = "no_baseline"
+            result["evidence"] = (f"No normal traffic to '{path}' has been seen yet, so the "
+                                  f"{size}-byte response cannot be compared.")
+            return result
+        normal, samples = seen.most_common(1)[0]
+        result.update(normal_bytes_for_path=normal, baseline_samples=sum(seen.values()))
+        if abs(size - normal) <= max(16, normal * 0.02):
+            result["response_vs_normal"] = "same_as_normal"
+            result["evidence"] = (f"The response ({size} B) matches the normal response for "
+                                  f"'{path}' ({normal} B): the payload was most likely ignored and "
+                                  f"no file or database content was returned.")
+        else:
+            result["response_vs_normal"] = "differs_from_normal"
+            result["evidence"] = (f"The response ({size} B) differs from the normal response for "
+                                  f"'{path}' ({normal} B): the server returned something unusual, "
+                                  f"possibly the requested content. Verify on the victim.")
+        return result
+
+    def warm_up(self, log_file, max_bytes=2_000_000):
+        """Learn from the tail of the existing log, so verdicts work right after a restart."""
+        learned = 0
+        try:
+            with open(log_file, "rb") as f:
+                f.seek(0, os.SEEK_END)
+                f.seek(max(0, f.tell() - max_bytes))
+                for raw in f:
+                    m = NGINX_REGEX.search(raw.decode("utf-8", "replace"))
+                    if not m:
+                        continue
+                    _, _, raw_uri, status, size = m.groups()
+                    uri = urllib.parse.unquote_plus(raw_uri)
+                    if LFI_REGEX.search(uri) or SQLI_REGEX.search(uri):
+                        continue
+                    self.observe(raw_uri, status, self.parse_size(size))
+                    learned += 1
+        except OSError:
+            pass
+        return learned
+
 
 # Detection rules and their MITRE ATT&CK mapping (https://attack.mitre.org).
 RULES = {
@@ -170,6 +254,7 @@ class SocEngine:
             self.alerts_file = REPO_ROOT / self.alerts_file
         self.alerts_file.parent.mkdir(parents=True, exist_ok=True)
         self.current_line = ""  # raw log line being processed, attached to alerts
+        self.web_baseline = WebBaseline()
         self.failed_attempts = defaultdict(list)   # short window, for the brute-force rule
         self.failure_history = defaultdict(list)   # [(timestamp, user)], for ssh_compromise
         self.blocked = set()  # {(ip, port)} blocked during this run
@@ -340,32 +425,41 @@ class SocEngine:
 
     # ---------- Web detection
 
-    def handle_web(self, src_ip, method, raw_uri, status_code):
+    def handle_web(self, src_ip, method, raw_uri, status_code, body_bytes="-"):
         ip = parse_ip(src_ip)
         if ip is None:
             return
         uri = urllib.parse.unquote_plus(raw_uri)
+        size = WebBaseline.parse_size(body_bytes)
+        attack = next((rule_id for rule_id, regex in (("web_lfi", LFI_REGEX), ("web_sqli", SQLI_REGEX))
+                       if regex.search(uri)), None)
+
+        if attack is None:
+            # Normal traffic (whitelisted included) teaches the engine what "normal" looks like.
+            self.web_baseline.observe(raw_uri, status_code, size)
 
         if self.is_whitelisted(ip):
             print(f"[-] [FALSE POSITIVE] Web traffic ignored from whitelisted IP: {ip}")
             return
 
-        for rule_id, regex in (("web_lfi", LFI_REGEX), ("web_sqli", SQLI_REGEX)):
-            if regex.search(uri):
-                print("\n" + "!" * 50)
-                print(f"[CRITICAL WEB INCIDENT] {RULES[rule_id]['name']} detected!")
-                print(f"[*] Source: {src_ip} | Method: {method} | HTTP status: {status_code}")
-                print(f"[*] URI: {uri}")
-                print(attack_line(rule_id))
-                print("!" * 50 + "\n")
-                result = self.block_ip(src_ip, 80)
-                self.emit_alert(rule_id, src_ip, {
-                    "http_method": method,
-                    "uri": uri,
-                    "uri_raw": raw_uri,
-                    "http_status": int(status_code),
-                }, action={"type": "block", "port": 80, "result": result})
-                return
+        if attack:
+            evidence = self.web_baseline.assess(raw_uri, status_code, size)
+            print("\n" + "!" * 50)
+            print(f"[CRITICAL WEB INCIDENT] {RULES[attack]['name']} detected!")
+            print(f"[*] Source: {src_ip} | Method: {method} | HTTP status: {status_code}")
+            print(f"[*] URI: {uri}")
+            print(f"[*] Evidence: {evidence['evidence']}")
+            print(attack_line(attack))
+            print("!" * 50 + "\n")
+            result = self.block_ip(src_ip, 80)
+            self.emit_alert(attack, src_ip, {
+                "http_method": method,
+                "uri": uri,
+                "uri_raw": raw_uri,
+                "http_status": int(status_code),
+                **evidence,
+            }, action={"type": "block", "port": 80, "result": result})
+            return
 
         if status_code.startswith("4"):
             print(f"[*] [SUSPICIOUS_WEB] Client error ({status_code}) from {src_ip}: {method} {uri}")
@@ -440,6 +534,8 @@ def main():
     mode = "DRY-RUN" if engine.dry_run else ("LIVE" if engine.response_enabled else "DETECT ONLY")
     print(f"[+] SOC Engine v4 (SSH + Web IDS/IPS) | mode: {mode}")
     print(f"[+] Alerts (JSONL): {engine.alerts_file}")
+    learned = engine.web_baseline.warm_up(engine.log_file)
+    print(f"[+] Web baseline: learned from {learned} normal request(s) in the existing log")
     print(f"[+] Log: {engine.log_file} | Victim: {engine.target_host} | "
           f"SSH threshold: {engine.threshold}/{engine.window:g}s")
 

@@ -82,6 +82,19 @@ to print the mapping.
   or `[BENIGN_WEB]` (2xx).
 - **Scope**: attack patterns are matched only against the parsed request URI. A payload in the
   User-Agent or Referer does not trigger a block.
+- **Did the web attack work? (response evidence)**: an HTTP 200 alone proves nothing: a server
+  that ignores `?f=../../etc/passwd` still answers 200 with its normal page. The engine learns the
+  normal response size for each path from benign traffic (and from the tail of the existing log at
+  startup), then compares every attack's response against it:
+
+  | `response_vs_normal` | Meaning |
+  |---|---|
+  | `same_as_normal` | Same size as the normal page: the payload was ignored, nothing leaked |
+  | `differs_from_normal` | Unusual response: possibly the requested content. Verify on the victim |
+  | `error_status` | 4xx/5xx: the request was rejected |
+  | `no_baseline` | No normal traffic to that path seen yet |
+
+  The verdict and a one-line explanation are stored in the alert and shown on the console.
 
 **Response safety**
 - Every IP taken from a log line is validated with Python's `ipaddress` before use, and the SSH
@@ -262,7 +275,7 @@ flowchart LR
 
 Each report has two parts:
 1. **Facts** taken straight from the alert: rule, ATT&CK technique, source IP, response result,
-   raw log line. The model never writes these.
+   response evidence, raw log line. The model never writes these.
 2. **AI triage**: summary, likely attacker intent, whether the attack itself likely succeeded,
    recommended next steps, false-positive considerations.
 
@@ -281,6 +294,12 @@ Each report has two parts:
     The model can't turn this off;
   - the model must answer in a fixed JSON schema (Ollama structured outputs). Invalid or
     incomplete answers are rejected, and the model's own text is sanitized before it's written.
+- **Deterministic evidence first, AI second.** In early runs, a 7B model judged five identical
+  LFI attempts (all `200`, 615 bytes, the default page) as "failed" once and "succeeded" four
+  times: it was guessing from the status code. Now the engine's response evidence is passed to the
+  model as a trusted fact, older alerts are enriched the same way at triage time, and if the
+  model's verdict still contradicts the evidence, the report says so and the triage record sets
+  `ai_contradicts_evidence: true`.
 - **Failure-safe.** Progress is tracked in `alerts/triage.state`, so each alert is triaged once.
   If Ollama is unreachable (e.g. the model host is switched off), a facts-only report is written
   immediately and the alert stays **pending**; it's re-triaged automatically once Ollama is back,
