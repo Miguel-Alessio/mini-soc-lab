@@ -16,3 +16,5 @@ id_*
 # alerts produced by the engine (real IPs from the lab)
 alerts/
 *.jsonl
+
+*.bak
