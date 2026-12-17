@@ -2,6 +2,8 @@
 
 [![tests](https://github.com/Miguel-Alessio/mini-soc-lab/actions/workflows/tests.yml/badge.svg)](https://github.com/Miguel-Alessio/mini-soc-lab/actions/workflows/tests.yml)
 
+![Demo: an LFI attack is detected, the attacker is blocked, and a local LLM triages the alert](docs/demo.gif)
+
 A home Security Operations Center built on physical hardware: two Raspberry Pis, a managed
 switch and a laptop. The victim sits on an isolated lab segment behind a Pi that acts as router,
 firewall and SIEM. Its logs are centralized over syslog, a Python engine detects SSH brute force
