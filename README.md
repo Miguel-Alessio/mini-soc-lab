@@ -1,5 +1,7 @@
 # Mini-SOC & Incident Response Lab
 
+[![tests](https://github.com/Miguel-Alessio/mini-soc-lab/actions/workflows/tests.yml/badge.svg)](https://github.com/Miguel-Alessio/mini-soc-lab/actions/workflows/tests.yml)
+
 A home Security Operations Center built on physical hardware: two Raspberry Pis, a managed
 switch and a laptop. The victim sits on an isolated lab segment behind a Pi that acts as router,
 firewall and SIEM. Its logs are centralized over syslog, a Python engine detects SSH brute force
@@ -155,6 +157,8 @@ to print the mapping.
 │   └── llm_triage.py           # local-LLM incident reports (advisory)
 ├── alerts/                     # created at runtime, git-ignored
 │   └── alerts.jsonl            # one JSON object per incident
+├── tests/                      # unit tests (standard library only)
+├── .github/workflows/tests.yml # CI: runs the tests on every push
 ├── systemd/
 │   ├── soc-engine.service      # run the engine as a service
 │   └── soc-triage.service      # run the LLM triage as a service
@@ -446,7 +450,28 @@ ls alerts/reports/                        # one Markdown report per incident
 However long the model takes, the engine has already blocked the attacker, so the delay never
 affects the response.
 
-## Test scenarios
+## Automated tests
+
+53 unit tests run on every push via GitHub Actions (Python 3.9, 3.11 and 3.12), using only the
+standard library: no network, no SSH, no model. Run them locally with:
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+| Area | What is checked |
+|---|---|
+| SSH rules | brute-force threshold and window, per-IP counters, usernames with `-`/`.`, low-and-slow guessing caught by `ssh_compromise`, typos and key logins not flagged, lookback expiry |
+| Web rules | LFI / SQLi (incl. URL-encoded), payload in User-Agent ignored, `--` inside words, whitelist, duplicate blocks skipped |
+| Response evidence | same-as-normal / differs / error / no-baseline verdicts, attacks never poison the baseline |
+| Response safety | victim and loopback never blocked, invalid IPs and ports never reach a command, SSH command is an argument list with `-C` then `-I INPUT 1` |
+| LLM triage | untrusted fields can't close the data block, injection detection incl. double encoding, schema validation, contradiction flag, enrichment of older alerts, pending/retry when the model is offline, good reports never overwritten |
+
+The suite was checked against six bugs that actually happened while building this lab (the `\w+`
+username regex, `-A` instead of `-I INPUT 1`, no self-protection, attacks feeding the baseline,
+single URL-decoding, pending alerts marked done): each one makes it fail.
+
+## Test scenarios (on the real lab)
 
 Run from the attacker laptop (the victim is `10.10.10.10`). Make sure the laptop's address is
 **not** in the whitelist.
