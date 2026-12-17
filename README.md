@@ -1,9 +1,11 @@
 # Mini-SOC & Incident Response Lab
 
-A home Security Operations Center built on physical hardware: two Raspberry Pis and a laptop.
-Logs from a victim endpoint are centralized over syslog, a Python engine detects SSH brute
-force and web attacks in real time, and an automated response (SOAR) blocks the attacker on
-the victim's firewall over SSH, within seconds and with no human in the loop.
+A home Security Operations Center built on physical hardware: two Raspberry Pis, a managed
+switch and a laptop. The victim sits on an isolated lab segment behind a Pi that acts as router,
+firewall and SIEM. Its logs are centralized over syslog, a Python engine detects SSH brute force
+and web attacks in real time, and an automated response (SOAR) blocks the attacker on the victim's
+firewall over SSH, within seconds and with no human in the loop. A local LLM then writes an
+analyst-style report for every incident.
 
 > Lab project for learning detection engineering and incident response. Not production software.
 
@@ -11,33 +13,61 @@ the victim's firewall over SSH, within seconds and with no human in the loop.
 
 ```mermaid
 flowchart LR
-    A["Laptop (Pop!_OS)<br/>attacker + admin"] -- "SSH brute force<br/>HTTP LFI / SQLi" --> V
-    subgraph V["lab-vuln1 (Raspberry Pi)<br/>victim"]
-        S[OpenSSH] --> R1[rsyslog]
-        N[Nginx access.log] -- imfile --> R1
-        F[(iptables)]
-    end
-    R1 -- "syslog UDP/514" --> L
-    subgraph L["lab-server (Raspberry Pi)<br/>SIEM / SOAR"]
-        R2[rsyslog] --> LOG["/var/log/remote-hosts.log"]
-        LOG -- tail --> E[soc_engine.py]
-    end
-    E -- "SSH (ed25519 key)<br/>sudo iptables -I INPUT 1 ... DROP" --> F
+    A["Laptop (Pop!_OS)<br/>attacker + admin + Ollama<br/>home network"]
+    S["lab-server (Pi 3B+)<br/>router + firewall + SIEM / SOAR<br/>wlan0 192.0.2.20 | eth0 10.10.10.1"]
+    SW["Managed switch<br/>VLAN 2, ports 1-6"]
+    V["lab-vuln1 (Pi 2)<br/>victim, 10.10.10.10<br/>OpenSSH, Nginx, iptables"]
+    A -- "attacks, filtered + routed" --> S
+    S --> SW --> V
+    V -. "syslog UDP/514" .-> S
+    S -. "SSH: iptables DROP the attacker" .-> V
+    S -. "alerts to the LLM, HTTP :11434" .-> A
 ```
 
-| Node | Role | Software |
-|---|---|---|
-| `lab-server` | SIEM + SOAR | rsyslog (receiver), `soc_engine.py` |
-| `lab-vuln1` | Victim endpoint | Raspberry Pi OS, OpenSSH, Nginx, rsyslog (forwarder) |
-| Laptop | Attacker / out-of-band management | ssh, curl, hydra |
+Home-network addresses in this README and in `configs/` are placeholders (`192.0.2.x`); the lab
+subnet `10.10.10.0/24` is the actual design.
+
+| Node | Role | Interfaces | Software |
+|---|---|---|---|
+| `lab-server` (Raspberry Pi 3B+) | SIEM, SOAR, **router/firewall** for the lab | `wlan0` home network, `eth0` = `10.10.10.1` | rsyslog (receiver), `soc_engine.py`, `llm_triage.py`, iptables |
+| `lab-vuln1` (Raspberry Pi 2) | Victim endpoint | `eth0` = `10.10.10.10` (static), Wi-Fi **off** | Raspberry Pi OS, OpenSSH, Nginx, rsyslog (forwarder) |
+| Laptop | Attacker, admin, LLM host | home network | ssh, curl, hydra, Ollama (GPU) |
+| TP-Link TL-SG108E | Managed switch | ports 1–6 = lab VLAN 2, 7–8 = home | |
 
 ### Data flow
-1. **Telemetry**: `lab-vuln1` forwards all its logs (including `sshd` auth events) to `lab-server`
-   over UDP 514. The Nginx access log is read by rsyslog's `imfile` module and tagged `nginx_access:`.
-2. **Ingestion**: `lab-server` writes every remote message to `/var/log/remote-hosts.log`.
-3. **Detection**: `soc_engine.py` tails that file and runs each line through the detection rules.
-4. **Response**: when a rule fires, the engine SSHes into the victim and inserts an iptables
-   `DROP` rule for the attacker's IP on the targeted port.
+1. **Attack path**: the laptop reaches the lab only through `lab-server`, which routes and filters
+   every packet (`laptop → wlan0 → FORWARD rules → eth0 → victim`). No NAT on the way in, so the
+   victim and the engine see the attacker's real address.
+2. **Telemetry**: `lab-vuln1` forwards all its logs (including `sshd` auth events) to
+   `10.10.10.1` over UDP 514, on the isolated lab segment. The Nginx access log is read by
+   rsyslog's `imfile` module and tagged `nginx_access:`.
+3. **Ingestion**: `lab-server` writes the victim's messages to `/var/log/remote-hosts.log`.
+4. **Detection**: `soc_engine.py` tails that file and runs each line through the detection rules.
+5. **Response**: when a rule fires, the engine SSHes into the victim over the lab segment and
+   inserts an iptables `DROP` rule for the attacker's IP on the targeted port.
+6. **Triage**: `llm_triage.py` sends each alert to a local model and writes a Markdown report.
+
+## Network segmentation
+
+The victim is deliberately vulnerable, so it must not share a network with anything that matters.
+`lab-server` is the only door between the lab and the home network:
+
+| Direction | Policy | Why |
+|---|---|---|
+| home → lab | allowed **only** from the attacker laptop's addresses | anything else on the home network (phones, TVs) can't reach the victim |
+| lab → home | **dropped** | a compromised victim can't pivot into the home network |
+| lab → internet | allowed, NATed behind `wlan0` | package updates |
+| replies | allowed (`RELATED,ESTABLISHED`) | return traffic of allowed connections |
+
+The full rule set is in [`configs/lab-router.rules.v4`](configs/lab-router.rules.v4).
+
+- **Layer 2**: switch ports 1–6 are an untagged VLAN 2 (PVID 2), separate from the home ports.
+- **Layer 3**: the lab is its own subnet; `lab-server` has `net.ipv4.ip_forward=1` and the
+  FORWARD chain defaults to `DROP`.
+- **No side doors**: the victim's Wi-Fi is turned off (`nmcli radio wifi off`), so its only
+  network path is through the firewall.
+- **Verifiable**: from the laptop, `ping 10.10.10.10` replies with `ttl=63` (one router hop);
+  `ttl=64` would mean traffic is bypassing `lab-server`.
 
 ## Detection rules
 
@@ -117,6 +147,7 @@ to print the mapping.
 │   ├── config.example.json     # engine config template (copy to config.json)
 │   ├── rsyslog-client.conf     # lab-vuln1 forwarder
 │   ├── rsyslog-server.conf     # lab-server receiver (hardened)
+│   ├── lab-router.rules.v4     # lab-server firewall + NAT for the lab segment
 │   └── 010_soc_automation      # sudoers drop-in for lab-vuln1
 ├── scripts/
 │   ├── soc_engine.py           # detection & response engine
@@ -133,13 +164,57 @@ to print the mapping.
 
 ## Setup
 
-All IPs below are placeholders. Replace them with your own.
+Home-network addresses are placeholders: replace `192.0.2.x` with your own. Give the laptop a
+fixed address (a DHCP reservation in the home router), and the SIEM node's `wlan0` a static one.
 
-### 1. Victim node (`lab-vuln1`)
+### 0. Switch
+
+In the TL-SG108E web UI, put ports 1–6 in an 802.1Q VLAN 2 (untagged, PVID 2), and plug both
+Pis' Ethernet ports into them.
+
+### 1. SIEM node + lab router (`lab-server`)
+
+```bash
+# lab side: fixed gateway address on eth0, no default route (internet stays on wlan0)
+sudo nmcli con add type ethernet ifname eth0 con-name lab \
+  ipv4.method manual ipv4.addresses 10.10.10.1/24 ipv6.method disabled
+sudo nmcli con up lab
+
+# route between the home network and the lab
+echo 'net.ipv4.ip_forward=1' | sudo tee /etc/sysctl.d/90-lab-router.conf
+sudo sysctl --system
+
+# firewall + NAT (edit the laptop addresses inside first), kept across reboots
+sudo apt install iptables-persistent
+sudo iptables-restore < configs/lab-router.rules.v4
+sudo netfilter-persistent save
+
+# central log receiver: enable the UDP listener in /etc/rsyslog.conf
+#   module(load="imudp")
+#   input(type="imudp" port="514")
+sudo cp configs/rsyslog-server.conf /etc/rsyslog.d/10-remote.conf
+sudo rsyslogd -N1 && sudo systemctl restart rsyslog
+
+# the engine's user must be able to read the central log
+sudo usermod -aG adm $USER        # log out and back in afterwards
+
+git clone https://github.com/Miguel-Alessio/mini-soc-lab ~/mini-soc-lab && cd ~/mini-soc-lab
+cp configs/config.example.json configs/config.json   # edit addresses, user, whitelist
+```
+
+### 2. Victim node (`lab-vuln1`)
 
 ```bash
 sudo apt install nginx openssh-server rsyslog
-sudo cp configs/rsyslog-client.conf /etc/rsyslog.d/50-soc-forward.conf   # set the SIEM IP inside
+
+# static address on the lab segment, lab-server as gateway
+sudo nmcli con add type ethernet ifname eth0 con-name lab \
+  ipv4.method manual ipv4.addresses 10.10.10.10/24 ipv4.gateway 10.10.10.1 \
+  ipv4.dns 1.1.1.1 ipv6.method disabled
+sudo nmcli con up lab
+
+# ship logs to the SIEM over the lab segment
+sudo cp configs/rsyslog-client.conf /etc/rsyslog.d/50-soc-forward.conf
 sudo systemctl restart rsyslog
 
 # allow the SOAR user to run iptables without a password
@@ -147,26 +222,24 @@ sudo visudo -f /etc/sudoers.d/010_soc_automation      # paste configs/010_soc_au
 
 # anti-lockout: keep already-established sessions alive
 sudo iptables -A INPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+
+# last step, once everything works: no network path except through the firewall
+sudo nmcli radio wifi off
 ```
 
-### 2. SIEM node (`lab-server`)
-
+Then, from `lab-server`, give the SOAR its key to the victim:
 ```bash
-# enable the UDP listener in /etc/rsyslog.conf:
-#   module(load="imudp")
-#   input(type="imudp" port="514")
-sudo cp configs/rsyslog-server.conf /etc/rsyslog.d/10-remote.conf        # set the victim IP inside
-sudo systemctl restart rsyslog
-
-# SSH key for the automated response
 ssh-keygen -t ed25519
-ssh-copy-id <soar-user>@<victim-ip>
+ssh-copy-id <soar-user>@10.10.10.10
+```
 
-# the engine's user must be able to read the central log
-sudo usermod -aG adm $USER        # log out and back in afterwards
+### 2b. Attacker laptop
 
-git clone https://github.com/Miguel-Alessio/mini-soc-lab ~/mini-soc-lab && cd ~/mini-soc-lab
-cp configs/config.example.json configs/config.json   # edit IPs, user, whitelist
+Tell it the lab is reached through `lab-server` (persistent, per connection):
+```bash
+nmcli con modify "<connection name>" +ipv4.routes "10.10.10.0/24 192.0.2.20"
+nmcli con up "<connection name>"
+ip route get 10.10.10.10        # -> via 192.0.2.20
 ```
 
 ### 3. Run
@@ -307,49 +380,56 @@ Each report has two parts:
 
 ### Where the model runs
 
-In this lab the SIEM node is a Raspberry Pi with 1 GB of RAM on a 32-bit OS, which Ollama doesn't
-support, so the model runs on the **laptop** and `llm_triage.py` on the SIEM node calls it over the
-LAN. Logs still never leave the local network. (In a production SOC, the model would sit on a
-dedicated analysis host, not on a machine that is also used for attack simulation.)
+The SIEM node is a Raspberry Pi 3B+ with 1 GB of RAM on a 32-bit OS, which Ollama doesn't
+support, so the model runs on the **laptop's GPU** and `llm_triage.py` on the SIEM node calls it
+over the home network. Logs still never leave the local network. (In a production SOC, the model
+would sit on a dedicated analysis host, not on a machine that is also used for attack simulation.)
 
 ```mermaid
 flowchart LR
-    S["lab-server<br/>llm_triage.py"] -- "HTTP :11434<br/>(firewalled to lab-server only)" --> L["laptop<br/>Ollama"]
+    S["lab-server<br/>llm_triage.py"] -- "HTTP :11434<br/>(firewalled to lab-server only)" --> L["laptop<br/>Ollama, qwen2.5:7b on GPU"]
 ```
 
 **On the model host (laptop):**
 ```bash
 curl -fsSL https://ollama.com/install.sh | sh
-ollama pull qwen2.5:3b
+ollama pull qwen2.5:7b
 
 # listen on the LAN instead of localhost only
 sudo systemctl edit ollama
 #   [Service]
 #   Environment="OLLAMA_HOST=0.0.0.0:11434"
-sudo systemctl restart ollama
+sudo systemctl daemon-reload && sudo systemctl restart ollama
+ss -tln | grep 11434            # *:11434
 
 # the Ollama API has NO authentication: allow only the SIEM node
-sudo ufw allow from <siem-ip> to any port 11434 proto tcp
+sudo ufw allow from 192.0.2.20 to any port 11434 proto tcp
 sudo ufw enable
+
+ollama run qwen2.5:7b "hi" && ollama ps    # PROCESSOR should say "100% GPU"
 ```
 
 **On the SIEM node**, in `configs/config.json`:
 ```json
-"llm": { "endpoint": "http://<model-host-ip>:11434", "model": "qwen2.5:3b" }
+"llm": { "endpoint": "http://192.0.2.120:11434", "model": "qwen2.5:7b" }
 ```
 ```bash
 python3 scripts/llm_triage.py --check      # verifies the connection and that the model is pulled
 ```
 
-Give the model host a fixed IP (a DHCP reservation in the router), or the endpoint breaks when its
-address changes.
+Troubleshooting from this build:
+- `ollama ps` shows `100% CPU`: the NVIDIA driver isn't installed (`nvidia-smi` missing). On
+  Pop!_OS: `sudo apt install system76-driver-nvidia`, reboot. Measured here: **35–60 s per report
+  on CPU, 2–3 s on an RTX 5070 Ti Laptop GPU**.
+- Ollama still listens on `127.0.0.1` despite `OLLAMA_HOST`: another Ollama owns the port (here, an
+  old snap install). `sudo ss -tlnp | grep 11434` shows the PID; remove the duplicate.
 
 | Model host | Model | Notes |
 |---|---|---|
 | Pi, 64-bit OS, 2 GB | `qwen2.5:0.5b` | runs on the SIEM node itself, shallow analysis |
 | Pi, 64-bit OS, 4–8 GB | `qwen2.5:1.5b` | runs on the SIEM node itself, slow but usable |
-| Laptop, 8–16 GB RAM | `qwen2.5:3b` | good balance (used in this lab) |
-| Laptop with 16 GB+ or a GPU | `qwen2.5:7b` | best analysis |
+| Laptop, CPU only | `qwen2.5:3b` | ~30–60 s per report |
+| Laptop with an NVIDIA GPU | `qwen2.5:7b` | 2–3 s per report (used in this lab) |
 
 ### Run
 
@@ -363,33 +443,34 @@ ls alerts/reports/                        # one Markdown report per incident
 `alerts/triage.jsonl` keeps a machine-readable record per alert: model, latency,
 `possible_prompt_injection`, the analysis or the error.
 
-Expect several seconds to a minute per alert on a Raspberry Pi. The engine has already blocked the
-attacker by then, so the delay costs nothing.
+However long the model takes, the engine has already blocked the attacker, so the delay never
+affects the response.
 
 ## Test scenarios
 
-Run from the attacker laptop. Make sure the laptop's IP is **not** in the whitelist.
+Run from the attacker laptop (the victim is `10.10.10.10`). Make sure the laptop's address is
+**not** in the whitelist.
 
 **1. SSH brute force**
 ```bash
-ssh wronguser@<victim-ip>            # enter a wrong password 3 times
-# or: hydra -l root -P small-wordlist.txt ssh://<victim-ip>
+ssh wronguser@10.10.10.10            # enter a wrong password 3 times
+# or: hydra -l root -P small-wordlist.txt ssh://10.10.10.10
 ```
 Expected:
 ```
 [!] [ALERT - SSH] Failure #3 for 'wronguser' from 192.0.2.30
 [CRITICAL INCIDENT] SSH brute force from 192.0.2.30 - blocking
 [*] MITRE ATT&CK: T1110.001 Brute Force: Password Guessing (tactic: Credential Access, TA0006) | severity: high
-[ACTION SUCCESS] 192.0.2.30 blocked on port 22 (victim: 192.0.2.20)
+[ACTION SUCCESS] 192.0.2.30 blocked on port 22 (victim: 10.10.10.10)
 ```
 
 **1b. Successful brute force, low-and-slow**
 
 Guess slowly enough to stay under the brute-force threshold, then log in with the right password:
 ```bash
-ssh <user>@<victim-ip>      # 2 wrong passwords, then Ctrl+C
+ssh <user>@10.10.10.10      # 2 wrong passwords, then Ctrl+C
 sleep 65                    # let the 60 s brute-force window expire
-ssh <user>@<victim-ip>      # 1 wrong password, then the correct one
+ssh <user>@10.10.10.10      # 1 wrong password, then the correct one
 ```
 Expected: no brute-force incident (the counter restarts at #1), but the login triggers:
 ```
@@ -401,16 +482,16 @@ followed by a block on port 22 that freezes the attacker's freshly opened sessio
 
 **2. Directory traversal / LFI**
 ```bash
-curl "http://<victim-ip>/index.php?file=../../etc/passwd"
-curl --path-as-is "http://<victim-ip>/../../etc/passwd"   # --path-as-is stops curl normalizing ../
+curl "http://10.10.10.10/index.php?file=../../etc/passwd"
+curl --path-as-is "http://10.10.10.10/../../etc/passwd"   # --path-as-is stops curl normalizing ../
 ```
 Expected: `[CRITICAL WEB INCIDENT] Local File Inclusion / Traversal detected!`, tagged
 `T1190 Exploit Public-Facing Application`, and a block on port 80.
 
 **3. SQL injection**
 ```bash
-curl "http://<victim-ip>/?id=1%27%20union%20select%201,2--%20"
-curl "http://<victim-ip>/?user=admin%27%20or%20%271%27=%271"
+curl "http://10.10.10.10/?id=1%27%20union%20select%201,2--%20"
+curl "http://10.10.10.10/?user=admin%27%20or%20%271%27=%271"
 ```
 Expected: `[CRITICAL WEB INCIDENT] SQL Injection detected!`, tagged
 `T1190 Exploit Public-Facing Application`, and a block on port 80.
@@ -418,35 +499,47 @@ Expected: `[CRITICAL WEB INCIDENT] SQL Injection detected!`, tagged
 **4. False-positive checks**
 | Test | Expected |
 |---|---|
-| `curl http://<victim-ip>/` | `[BENIGN_WEB]`, no block |
-| `curl http://<victim-ip>/doesnotexist` | `[SUSPICIOUS_WEB]` (404), no block |
-| `curl -A "union select" http://<victim-ip>/` | `[BENIGN_WEB]`, payload in User-Agent is ignored |
+| `curl http://10.10.10.10/` | `[BENIGN_WEB]`, no block |
+| `curl http://10.10.10.10/doesnotexist` | `[SUSPICIOUS_WEB]` (404), no block |
+| `curl -A "union select" http://10.10.10.10/` | `[BENIGN_WEB]`, payload in User-Agent is ignored |
 | Any attack from a whitelisted IP | `[FALSE POSITIVE]`, no block |
 
 **5. Log injection (forged syslog)**
 
 Pretend to be the victim and send a fake SSH failure straight to the SIEM:
 ```bash
-logger -n <siem-ip> -P 514 -d "sshd[999]: Failed password for root from 6.6.6.6 port 1 ssh2"
+logger -n 192.0.2.20 -P 514 -d "sshd[999]: Failed password for root from 6.6.6.6 port 1 ssh2"
 ```
 Expected: the line never reaches `/var/log/remote-hosts.log`, because the hardened rsyslog
 config only accepts messages from the victim's IP. Without it, three such lines would make the
 engine block an arbitrary IP on the victim.
 
-Verify on the victim:
+**6. Network segmentation**
+
+| Test | Expected |
+|---|---|
+| laptop: `ping -c 2 10.10.10.10` | replies with `ttl=63`: traffic goes through the router |
+| laptop: `ip route get 10.10.10.10` | `via 192.0.2.20` |
+| victim: `ping -c 2 1.1.1.1` | works: lab → internet is allowed (NAT) |
+| victim: `ping -c 2 192.0.2.1` (any home address) | fails: lab → home is dropped |
+| any other home device: `curl http://10.10.10.10/` | times out: only the laptop may enter the lab |
+| SIEM: `sudo iptables -L FORWARD -n -v` | packet counters grow on the rules you just exercised |
+
+Verify blocks on the victim:
 ```bash
 sudo iptables -L INPUT -n --line-numbers
 ```
 
 ## Recovery (you blocked yourself)
 
-The block only covers the attacked port, and your laptop can still reach `lab-server`.
-Use it as a jump host:
+A block only covers the attacked port, and only for the attacker's address. If the laptop can no
+longer reach the victim on port 22, go through `lab-server`, which can always reach it over the
+lab segment:
 
 ```bash
-ssh <user>@<siem-ip>
-ssh <soar-user>@<victim-ip> 'sudo iptables -L INPUT -n --line-numbers'
-ssh <soar-user>@<victim-ip> 'sudo iptables -D INPUT <line-number>'    # remove one rule
+ssh <user>@192.0.2.20
+ssh <soar-user>@10.10.10.10 'sudo iptables -L INPUT -n --line-numbers'
+ssh <soar-user>@10.10.10.10 'sudo iptables -D INPUT <line-number>'    # remove one rule
 ```
 
 Or reset everything (then re-add the anti-lockout rule):
@@ -460,8 +553,13 @@ A reboot of the victim also clears all rules.
 ## Known limitations & hardening ideas
 
 - **Syslog over UDP is unauthenticated.** The hardened `rsyslog-server.conf` only accepts the
-  victim's IP, but UDP source addresses can still be spoofed on the LAN. Next step: TCP with TLS
-  or RELP between the nodes.
+  victim's address, and syslog now travels only on the isolated lab segment, so spoofing it needs a
+  device plugged into a lab port. Next step: TCP with TLS or RELP between the nodes.
+- **The lab can reach the internet.** Needed for updates, but a compromised victim could also
+  reach a command-and-control server. Stricter: allow only the package mirrors, or cut egress
+  entirely outside maintenance windows.
+- **The attacker laptop also hosts the model.** Fine for a lab; a real SOC keeps analysis tooling
+  on a host that is never used for offensive testing.
 - **Broad sudo rights.** `NOPASSWD` on all of `iptables` means whoever compromises the SIEM node
   can also flush the victim's firewall. Better: a wrapper script (e.g. `/usr/local/sbin/soc-block`)
   that accepts only a validated IP and port 22/80, and allow only that in sudoers.

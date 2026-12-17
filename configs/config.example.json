@@ -1,13 +1,14 @@
 {
   "log_file": "/var/log/remote-hosts.log",
   "target": {
-    "host": "192.0.2.10",
+    "host": "10.10.10.10",
     "user": "soc-user",
     "ssh_key": "~/.ssh/id_ed25519"
   },
   "whitelist": [
     "192.0.2.1",
-    "192.0.2.20"
+    "192.0.2.20",
+    "10.10.10.1"
   ],
   "ssh_bruteforce": {
     "threshold": 3,
@@ -23,8 +24,8 @@
     "file": "alerts/alerts.jsonl"
   },
   "llm": {
-    "endpoint": "http://192.0.2.30:11434",
-    "model": "qwen2.5:3b",
+    "endpoint": "http://192.0.2.120:11434",
+    "model": "qwen2.5:7b",
     "timeout_seconds": 180,
     "reports_dir": "alerts/reports",
     "triage_file": "alerts/triage.jsonl"

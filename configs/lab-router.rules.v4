@@ -1,0 +1,27 @@
+# lab-server: firewall + NAT for the lab segment (iptables-save format).
+# Install:  sudo iptables-restore < configs/lab-router.rules.v4 && sudo netfilter-persistent save
+#
+#   wlan0 = home network uplink (192.0.2.20 in this file; placeholder)
+#   eth0  = lab segment gateway (10.10.10.1)
+#
+# Policy: nothing is forwarded unless a rule says so.
+#   home -> lab   only the attacker/admin laptop's addresses
+#   lab  -> home  never (a compromised victim can't pivot into the home network)
+#   lab  -> internet allowed, NATed behind wlan0 (package updates)
+*filter
+:INPUT ACCEPT [0:0]
+:FORWARD DROP [0:0]
+:OUTPUT ACCEPT [0:0]
+-A FORWARD -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+-A FORWARD -s 192.0.2.104/32 -i wlan0 -o eth0 -j ACCEPT
+-A FORWARD -s 192.0.2.120/32 -i wlan0 -o eth0 -j ACCEPT
+-A FORWARD -i eth0 -d 192.0.2.0/24 -j DROP
+-A FORWARD -s 10.10.10.0/24 -i eth0 -o wlan0 -j ACCEPT
+COMMIT
+*nat
+:PREROUTING ACCEPT [0:0]
+:INPUT ACCEPT [0:0]
+:OUTPUT ACCEPT [0:0]
+:POSTROUTING ACCEPT [0:0]
+-A POSTROUTING -s 10.10.10.0/24 -o wlan0 -j MASQUERADE
+COMMIT
