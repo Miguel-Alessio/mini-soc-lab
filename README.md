@@ -452,7 +452,7 @@ affects the response.
 
 ## Automated tests
 
-53 unit tests run on every push via GitHub Actions (Python 3.9, 3.11 and 3.12), using only the
+53 unit tests run on every push via GitHub Actions (Python 3.11, 3.12 and 3.13), using only the
 standard library: no network, no SSH, no model. Run them locally with:
 
 ```bash
