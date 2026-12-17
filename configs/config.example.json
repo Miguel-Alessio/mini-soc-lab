@@ -21,5 +21,12 @@
   },
   "alerts": {
     "file": "alerts/alerts.jsonl"
+  },
+  "llm": {
+    "endpoint": "http://192.0.2.30:11434",
+    "model": "qwen2.5:3b",
+    "timeout_seconds": 180,
+    "reports_dir": "alerts/reports",
+    "triage_file": "alerts/triage.jsonl"
   }
 }

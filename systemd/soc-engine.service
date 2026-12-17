@@ -7,8 +7,8 @@ Wants=network-online.target
 Type=simple
 # Replace YOUR_USER with the account that owns ~/mini-soc-lab and the SSH key.
 User=YOUR_USER
-WorkingDirectory=%h/mini-soc-lab
-ExecStart=/usr/bin/python3 -u %h/mini-soc-lab/scripts/soc_engine.py -c %h/mini-soc-lab/configs/config.json
+WorkingDirectory=/home/YOUR_USER/mini-soc-lab
+ExecStart=/usr/bin/python3 -u /home/YOUR_USER/mini-soc-lab/scripts/soc_engine.py -c /home/YOUR_USER/mini-soc-lab/configs/config.json
 Restart=on-failure
 RestartSec=5
 

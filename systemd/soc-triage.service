@@ -1,0 +1,18 @@
+[Unit]
+Description=Mini-SOC LLM triage (advisory incident reports via Ollama)
+After=network-online.target ollama.service soc-engine.service
+Wants=ollama.service
+
+[Service]
+Type=simple
+# Replace YOUR_USER with the account that owns ~/mini-soc-lab.
+User=YOUR_USER
+WorkingDirectory=/home/YOUR_USER/mini-soc-lab
+ExecStart=/usr/bin/python3 -u /home/YOUR_USER/mini-soc-lab/scripts/llm_triage.py --follow -c /home/YOUR_USER/mini-soc-lab/configs/config.json
+Restart=on-failure
+RestartSec=10
+# The LLM is the heaviest thing on the Pi: keep it from starving detection.
+Nice=10
+
+[Install]
+WantedBy=multi-user.target
